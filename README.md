@@ -2,6 +2,39 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
+## Node interfaces and wiring
+
+Expose robot metadata, fresh joint state and scene reset. A reset with re-home enabled also calls external motion or gripper Tools and waits for their results.
+
+| Entry point | Inputs | Outputs | Typical upstream | Typical downstream |
+| --- | --- | --- | --- | --- |
+| `forge-sim-control-policy` | `tick`, `joint_state`, `tool_in`, `tool_response` | `tool_out`, `sim_command`, `tool_request` | gateway / simulator | gateway / simulator |
+
+Declared commands · [pyproject.toml](pyproject.toml) (`forge-sim-control-policy`)
+
+Port definitions · [config.py](src/sim_control_policy_node/config.py) · [info.py](src/sim_control_policy_node/info.py) · [runner.py](src/sim_control_policy_node/runner.py)
+
+### Endpoints and Tool bindings
+
+The provider announces its descriptor over `tool_out` and receives Gateway messages on `tool_in`. Public Tool IDs come from `tools.specs` in the deployment profile.
+
+| Endpoint | Operation | Semantics | What it does |
+| --- | --- | --- | --- |
+| `sim.control` | `get_robot_info` | Query | Read robot metadata and joint limits. |
+| `sim.control` | `get_joint_state` | Query | Read a fresh joint sample. A stale or unwired input returns NO_FRESH_ROBOT_STATE. |
+| `sim.control` | `reset` | Action | Reset the scene and run re-home if configured. |
+
+Descriptor and registration · [info.py](src/sim_control_policy_node/info.py) · [endpoint_lease.py](src/sim_control_policy_node/endpoint_lease.py) · [runner.py](src/sim_control_policy_node/runner.py)
+
+Request and result contracts · [TOOL_CONTRACTS.md](TOOL_CONTRACTS.md)
+
+### Version lines
+
+| Branch | Runtime family | Source for this line |
+| --- | --- | --- |
+| `master` | Forge 2.x | [pyproject.toml](pyproject.toml) · [interface](src/sim_control_policy_node/info.py) |
+| `stable/1.x` | Forge 1.x | [pyproject.toml](https://github.com/PhyAgentOS/operator-sim-control-policy/blob/0066690511ea17744f302340f67cc68fd96fd06e/pyproject.toml) · [interface](https://github.com/PhyAgentOS/operator-sim-control-policy/blob/0066690511ea17744f302340f67cc68fd96fd06e/src/sim_control_policy_node/info.py) |
+
 ## BREAKING CHANGE: Forge 2.x / Dora 1.x migration
 
 This migration from Forge 1.x / Dora 0.4.x requires coordinated deployment. Align the Forge packages, Dora CLI/coordinator/daemon, this node and its peer nodes before connecting a dataflow; replacing only one node in a Forge 1.x deployment is unsupported. Rebuild and redeploy executable artifacts with the matching environment. Keep `stable/1.x` for deployments that still use the previous stack.
@@ -11,8 +44,8 @@ The validated Python baseline is `forge-msgs==2.1.0`, `Pillow==13.0.0`, `forge-c
 This notice describes the deployment break from the previous stack; it does not declare hardware, real-model or sustained-run acceptance complete. See [this round's verification report](migration/msgs-2.1.0-report.json) for actual tests and outstanding gates.
 
 Standalone Forge Tool policy node that exposes simulation-scene control for the
-`robot-control-sim` skill: a **robot metadata query** and a **scene reset
-action with deferred re-home** on the `sim.control` endpoint.
+`robot-control-sim` skill: **robot metadata and joint-state queries** and a **scene reset
+action with optional re-home** on the `sim.control` endpoint.
 
 ## Node, Endpoint and Tool API
 
@@ -22,12 +55,13 @@ action with deferred re-home** on the `sim.control` endpoint.
 | Tool integration | Dora `ToolMessage` provider; caller-facing access through Gateway |
 | Direct HTTP Tool API | 0; this Node does not listen on HTTP; Gateway owns the invocation URL |
 | Endpoints | 1: `sim.control` |
-| Operations | 2: `get_robot_info` (Query), `reset` (Action, not cancellable, status supported; each has maximum concurrency 1) |
-| Gateway Tools | Deployment-defined in `tools.specs`; robot-control-sim binds 2 Tools to this Endpoint, listed below |
+| Operations | 3: `get_robot_info` and `get_joint_state` (Query), `reset` (Action, not cancellable, status supported; each has maximum concurrency 1) |
+| Gateway Tools | The table lists Tool IDs from this repository’s contract. The active profile selects public bindings in `tools.specs`. |
 
-| Tool ID (robot-control-sim configuration) | Endpoint / operation | Provider Node |
+| Tool ID (repository contract) | Endpoint / operation | Provider Node |
 | --- | --- | --- |
 | `sim.get_robot_info` | `sim.control / get_robot_info` | `sim_control_policy` |
+| `sim.get_joint_state` | `sim.control / get_joint_state` | `sim_control_policy` |
 | `sim.reset` | `sim.control / reset` | `sim_control_policy` |
 
 `reset` resets the scene through `sim_command`. With re-home configured, this Node is also a Tool caller:
@@ -48,6 +82,7 @@ Changes to Node entrypoints, Endpoints or Tool APIs must update this section and
 | tool_id | implementation_id | endpoint_id | operation | semantics |
 | --- | --- | --- | --- | --- |
 | `sim.get_robot_info` | `sim-control-policy` | `sim.control` | `get_robot_info` | query |
+| `sim.get_joint_state` | `sim-control-policy` | `sim.control` | `get_joint_state` | query |
 | `sim.reset` | `sim-control-policy` | `sim.control` | `reset` | action |
 
 Full request/response shapes, idempotency, and error codes are specified in
@@ -57,13 +92,13 @@ Full request/response shapes, idempotency, and error codes are specified in
 
 The `move-arm-by-ee` runtime chain (gateway → motion policies → motion server →
 controllers → mujoco) already moves the simulated arm by joint values or by EEF
-pose. Two things were missing for a simulation-control skill, and both live here
-so that no other runtime node needs to change:
+pose. This node provides the following simulation-control operations:
 
 - **`get_robot_info` (query)** — returns the validated robot descriptor
   (joint names/order, dof, per-joint kind/limits, EEF site, initial pose) so
   agents can discover any bundled or user-supplied robot at runtime instead of
   parsing SKILL.md.
+- **`get_joint_state` (query)** — returns the latest fresh joint state from the simulator.
 - **`reset` (action)** — resets the MuJoCo scene (`reset_scene` over
   `sim_command`) **and re-homes the robot** to the descriptor's `initial_qpos`.
   The re-home rides the gateway's public caller channel: after a `settle_ms`

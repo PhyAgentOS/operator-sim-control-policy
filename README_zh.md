@@ -2,6 +2,39 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
+## 节点接口与接线
+
+提供机器人元数据查询、最新关节状态查询和场景复位。开启归位后，复位流程还会调用外部运动或夹爪 Tool，并等待结果。
+
+| 运行入口 | 输入 | 输出 | 常见上游类型 | 常见下游类型 |
+| --- | --- | --- | --- | --- |
+| `forge-sim-control-policy` | `tick`, `joint_state`, `tool_in`, `tool_response` | `tool_out`, `sim_command`, `tool_request` | Gateway / 仿真器 | Gateway / 仿真器 |
+
+命令定义 · [pyproject.toml](pyproject.toml) (`forge-sim-control-policy`)
+
+端口定义 · [config.py](src/sim_control_policy_node/config.py) · [info.py](src/sim_control_policy_node/info.py) · [runner.py](src/sim_control_policy_node/runner.py)
+
+### Endpoint 注册与 Tool 映射
+
+提供节点通过 `tool_out` 通告描述符，从 `tool_in` 接收 Gateway 消息。对外 Tool ID 由部署 profile 的 `tools.specs` 配置。
+
+| Endpoint | Operation | 语义 | 功能 |
+| --- | --- | --- | --- |
+| `sim.control` | `get_robot_info` | Query | 读取机器人元数据和关节限位。 |
+| `sim.control` | `get_joint_state` | Query | 读取新鲜的关节状态。输入缺失或过期时返回 NO_FRESH_ROBOT_STATE。 |
+| `sim.control` | `reset` | Action | 复位场景，按配置执行归位。 |
+
+描述符与注册实现 · [info.py](src/sim_control_policy_node/info.py) · [endpoint_lease.py](src/sim_control_policy_node/endpoint_lease.py) · [runner.py](src/sim_control_policy_node/runner.py)
+
+请求与返回契约 · [TOOL_CONTRACTS.md](TOOL_CONTRACTS.md)
+
+### 版本适用范围
+
+| 分支 | 运行环境 | 对应版本源码 |
+| --- | --- | --- |
+| `master` | Forge 2.x | [pyproject.toml](pyproject.toml) · [接口实现](src/sim_control_policy_node/info.py) |
+| `stable/1.x` | Forge 1.x | [pyproject.toml](https://github.com/PhyAgentOS/operator-sim-control-policy/blob/0066690511ea17744f302340f67cc68fd96fd06e/pyproject.toml) · [接口实现](https://github.com/PhyAgentOS/operator-sim-control-policy/blob/0066690511ea17744f302340f67cc68fd96fd06e/src/sim_control_policy_node/info.py) |
+
 ## BREAKING CHANGE：Forge 2.x / Dora 1.x 迁移
 
 本次从 Forge 1.x / Dora 0.4.x 升级需要协同部署。节点对接前必须对齐 Forge 包、Dora CLI/coordinator/daemon、本节点及上下游节点的版本；不支持在 Forge 1.x 部署中只替换单个节点。可执行产物也需要使用匹配环境重新构建和部署。仍使用旧技术栈的部署请保留在 `stable/1.x`。
@@ -11,7 +44,7 @@
 这里的 breaking change 指旧技术栈的部署迁移，不代表真机、真实模型或长时间运行已完成验收。实际测试和未完成项见[本轮验证报告](migration/msgs-2.1.0-report.json)。
 
 独立 Forge Tool 策略节点，为 `robot-control-sim` 提供仿真场景控制：
-在 `sim.control` Endpoint 上暴露机器人元数据查询和带延迟归位的场景复位 Action。
+在 `sim.control` Endpoint 上提供机器人元数据查询、最新关节状态查询，以及可选归位的场景复位 Action。
 
 ## Node、Endpoint 与 Tool API
 
@@ -21,12 +54,13 @@
 | Tool 接入方式 | Dora `ToolMessage` provider；通过 Gateway 暴露调用入口 |
 | 直接 HTTP Tool API | 0；本 Node 不监听 HTTP，调用地址属于 Gateway |
 | Endpoint 数 | 1：`sim.control` |
-| operation 数 | 2：`get_robot_info`（Query）、`reset`（Action，不可取消、可查状态；各自最大并发 1） |
-| Gateway Tool 数 | 由 `tools.specs` 决定；robot-control-sim 为本 Endpoint 配置 2 个 Tool，见下表 |
+| operation 数 | 3：`get_robot_info` 和 `get_joint_state`（Query）、`reset`（Action，不可取消、可查状态；各自最大并发 1） |
+| Gateway Tool 数 | 下表列出本仓契约中的 Tool ID；实际对外公开的 ID 取决于部署的 `tools.specs` |
 
-| Tool ID（robot-control-sim 配置） | Endpoint / operation | provider Node |
+| Tool ID（仓内契约） | Endpoint / operation | provider Node |
 | --- | --- | --- |
 | `sim.get_robot_info` | `sim.control / get_robot_info` | `sim_control_policy` |
+| `sim.get_joint_state` | `sim.control / get_joint_state` | `sim_control_policy` |
 | `sim.reset` | `sim.control / reset` | `sim_control_policy` |
 
 `reset` 经 `sim_command` 复位场景；配置 re-home 时，本 Node 同时作为 Tool caller，
@@ -47,6 +81,7 @@ ToolSpec 的 `implementation_id` 是部署绑定标识，可不同于包名或 N
 | tool_id | implementation_id | endpoint_id | operation | 语义 |
 | --- | --- | --- | --- | --- |
 | `sim.get_robot_info` | `sim-control-policy` | `sim.control` | `get_robot_info` | query |
+| `sim.get_joint_state` | `sim-control-policy` | `sim.control` | `get_joint_state` | query |
 | `sim.reset` | `sim-control-policy` | `sim.control` | `reset` | action |
 
 完整请求/响应、幂等性和错误码见 [`TOOL_CONTRACTS.md`](TOOL_CONTRACTS.md)。
@@ -54,10 +89,11 @@ ToolSpec 的 `implementation_id` 是部署绑定标识，可不同于包名或 N
 ## 设计目的
 
 `move-arm-by-ee` 的运行链（gateway → motion policies → motion server → controllers → mujoco）
-已经支持关节值与末端位姿运动。本仓库补充两项仿真控制能力，无需修改其他运行时节点：
+已经支持关节值与末端位姿运动。本节点提供以下仿真控制操作。
 
 - `get_robot_info`（Query）：返回校验后的机器人描述，包含关节名称/顺序、自由度、类型/限制、
   末端 site 和初始位姿，使 Agent 在运行时发现内置或用户提供的机器人，而非解析 SKILL.md。
+- `get_joint_state`（Query）：返回仿真器最近一次有效期内的关节状态。
 - `reset`（Action）：经 `sim_command` 发送 `reset_scene`，并将机器人归位到 descriptor 的 `initial_qpos`。
   归位经 Gateway 公共调用通道完成：等待 `settle_ms` 后调用 `move_joints`/`set_opening`，
   聚合完成状态后才结束外层调用。因此归位模式下 `sim.reset` 的终态意味着场景和机器人都已回到初始状态，
